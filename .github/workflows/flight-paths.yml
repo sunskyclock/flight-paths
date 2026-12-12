@@ -1,0 +1,33 @@
+# Nightly recent flight paths for the Sun & Sky app. Runs in the public repository sunskyclock/flight-paths, next to
+# harvest.py and airports.tsv (master copies: tools/flight and app/src/main/assets in the app's repository).
+# The app reads https://raw.githubusercontent.com/sunskyclock/flight-paths/data/dep/<IATA>.json
+#
+# The data branch is replaced by a single new commit each night, so the repository doesn't grow day by day; the files
+# themselves keep the last 7 days. Data: adsb.lol, Open Database Licence 1.0 (LICENSE on the data branch).
+# Optional secret ADSBLOL_KEY (free, from https://www.adsb.lol/request): 1,000 requests a day instead of 500.
+name: flight-paths
+on:
+  schedule: [{ cron: '35 23 * * *' }]      # 05:05 IST, after India's evening flights have landed
+  workflow_dispatch: {}
+permissions: { contents: write }
+concurrency: { group: flight-paths, cancel-in-progress: false }
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Last night's files
+        run: |
+          mkdir -p out
+          git fetch --depth 1 origin data && git --work-tree=out checkout FETCH_HEAD -- . || echo "first run"
+      - name: Harvest
+        env: { ADSBLOL_KEY: '${{ secrets.ADSBLOL_KEY }}' }
+        run: python3 -I harvest.py --out out --airports airports.tsv --budget ${{ secrets.ADSBLOL_KEY != '' && 950 || 450 }}
+      - name: Publish
+        run: |
+          cp LICENSE-DATA out/LICENSE
+          cd out
+          git init -q -b data && git add -A
+          git -c user.name=flight-paths -c user.email=actions@users.noreply.github.com commit -qm "Flight paths $(date -u +%F)"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data
