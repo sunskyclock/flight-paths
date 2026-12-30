@@ -1,8 +1,10 @@
 """Nightly harvest of recent flight paths over India, for "Prayer times in flight" (flight step 5).
 
 What it does, each run:
-  1. Finds the Indian aircraft flying now (ICAO addresses 800000-83FFFF): adsb.lol's live lists by aircraft
-     type, plus every aircraft seen on earlier runs (fleet.json).
+  1. Finds the aircraft flying now from adsb.lol's live lists by aircraft type: every Indian aircraft (ICAO addresses
+     800000-83FFFF), and Gulf airlines' aircraft (Emirates, Qatar, Etihad, Saudia, Air Arabia, flydubai, Oman Air,
+     by callsign) when they are over India. Aircraft seen on earlier runs are kept in fleet.json. With --discover-only
+     the run stops here (a few dozen requests): the daytime runs only add aircraft, so the night run knows more of them.
   2. Fetches the last ~24 hours of positions of each aircraft not fetched in the last 20 hours, within a daily
      budget (keyless tier: 500 requests a day per address; with a free key 1,000). One request per aircraft.
   3. Splits each trace into flights, finds the airports at both ends, estimates the moment of take-off and
@@ -14,13 +16,20 @@ What it does, each run:
 The phone downloads only its departure airport's file and picks the flight itself (by callsign, else by route
 and take-off time), so the flight number never leaves the phone.
 
+  5. Checks itself (the lesson of Train Radar, docs/research/train-radar.md): it stops when the day's requests are used
+     up, and an aircraft counts as fetched only when adsb.lol answered; status.json keeps each night's counts. Nothing is written when the last
+     files can't be read or the night brought no flights (exit 2). When flights fell by a third against recent nights, what
+     was found is still written, as it only adds to the 7 days, and warning.txt next to --out makes the run end red.
+
 Data: adsb.lol, Open Database Licence (ODbL) 1.0; files made from it are under ODbL too (see LICENSE in the
 output). Airports: app/src/main/assets/airports.tsv (OurAirports, public domain; mwgg/Airports, MIT).
 
 Run: python3 -I tools/flight/harvest.py --out <dir> [--budget 450] [--key-env ADSBLOL_KEY] [--airports airports.tsv]
+     [--discover-only] [--minutes 45]
+Tests: python3 tools/flight/test_harvest.py
 In the public repository it runs nightly from flight-paths.yml (a copy of tools/flight/flight-paths.yml).
 """
-import argparse, gzip, json, math, os, sys, time, urllib.request, urllib.error
+import argparse, gzip, json, math, os, statistics, sys, time, urllib.request, urllib.error
 from datetime import datetime, timezone, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,8 +40,22 @@ API = 'https://api.adsb.lol'
 UA = 'sun-sky-clock-flight-paths/1 (nightly, keyless unless a key is set)'
 # the types Indian airlines fly; the live list of each is one request
 TYPES = ['A20N', 'A21N', 'A320', 'A321', 'A319', 'A332', 'A333', 'A339', 'A359', 'A35K', 'B738', 'B38M', 'B39M', 'B737',
-         'B77W', 'B77L', 'B788', 'B789', 'AT76', 'AT75', 'AT72', 'DH8D', 'E75L', 'E190', 'CRJ7', 'DO28', 'C208']
+         'B77W', 'B77L', 'B788', 'B789', 'B78X', 'A388', 'AT76', 'AT75', 'AT72', 'DH8D', 'E75L', 'E190', 'CRJ7', 'DO28', 'C208']
 KEEP_DAYS = 7
+# Gulf airlines flying to India (ICAO callsign prefixes): Emirates, Qatar, Etihad, Saudia, Air Arabia, flydubai, Oman Air
+GULF = ('UAE', 'QTR', 'ETD', 'SVA', 'ABY', 'FDB', 'OMA')
+
+
+def over_india(a):
+    """A live-list entry over India or its coast (a box, minus Pakistan); overflights are weeded out after a fetch."""
+    lat, lon = a.get('lat'), a.get('lon')
+    if lat is None or lon is None: return False
+    if not (6 <= lat <= 35.5 and 68 <= lon <= 97.5): return False
+    return not (lat > 24 and lon < 71.5) and not (lat > 30 and lon < 74.5)
+
+
+def is_gulf(a):
+    return (a.get('flight') or '').strip()[:3] in GULF and not is_indian(a.get('hex', ''))
 
 
 def is_indian(hexid):
@@ -40,27 +63,62 @@ def is_indian(hexid):
     except ValueError: return False
 
 
+class Refused(Exception):
+    """adsb.lol gave no answer (too many requests, an error, no connection), which is not the same as "nothing known"."""
+
+
+class Stop(Exception):
+    """No more requests this run: the budget, the time or the day's limit is used up, or adsb.lol keeps failing."""
+
+
 class Api:
-    def __init__(self, key, budget):
-        self.key, self.left, self.used = key, budget, 0
+    """adsb.lol's limit is a number of requests a day (reset at 00:00 UTC): 500 for an internet address, shared with whoever
+    else used it that day, or 1,000 for a free key. Over it, the answer is 429 with the seconds until the reset."""
+    GAP = 1.0                                 # seconds between requests, out of politeness
+    WAIT = 120                                # a 429 with a longer wait than this is the day's limit: stop
+    GIVE_UP = 6                               # this many requests failed in a row, each tried 3 times: stop asking
+
+    def __init__(self, key, budget, minutes=45, clock=time.monotonic, sleep=time.sleep, opener=urllib.request.urlopen):
+        self.key, self.left, self.used, self.refused = key, budget, 0, 0
+        self.clock, self.sleep, self.opener = clock, sleep, opener
+        self.last, self.row, self.end = None, 0, clock() + minutes * 60
+
+    def _wait(self):
+        if self.last is not None:
+            w = self.last + self.GAP - self.clock()
+            if w > 0: self.sleep(w)
+        self.last = self.clock()
 
     def get(self, path):
-        if self.left <= 0: raise RuntimeError('budget')
-        self.left -= 1; self.used += 1
+        """The answer, or None when adsb.lol has nothing for it (404). Every try counts against the budget."""
+        if self.row >= self.GIVE_UP: raise Stop('adsb.lol keeps failing')
         req = urllib.request.Request(API + path, headers={'User-Agent': UA, 'Accept-Encoding': 'gzip', **({'x-api-key': self.key} if self.key else {})})
         for attempt in range(3):
+            if self.left <= 0: raise Stop('budget')
+            if self.clock() > self.end: raise Stop('time')
+            self._wait()
+            self.left -= 1; self.used += 1
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
+                with self.opener(req, timeout=60) as r:
                     raw = r.read()
-                    if raw[:2] == b'\x1f\x8b': raw = gzip.decompress(raw)
-                    return json.loads(raw)
+                if raw[:2] == b'\x1f\x8b': raw = gzip.decompress(raw)
+                d = json.loads(raw)
+                self.row = 0
+                return d
             except urllib.error.HTTPError as e:
-                if e.code == 404: return None
-                if e.code == 429 or e.code >= 500: time.sleep(10 * (attempt + 1)); continue
-                raise
-            except (urllib.error.URLError, TimeoutError):
-                time.sleep(5 * (attempt + 1))
-        return None
+                if e.code == 404: self.row = 0; return None
+                self.refused += 1
+                if e.code == 429:
+                    wait = e.headers.get('Retry-After') or e.headers.get('x-ratelimit-reset') or ''
+                    if wait.isdigit() and int(wait) > self.WAIT: raise Stop(f"the day's requests are used up, new ones in {int(wait) // 60} min")
+                    if wait.isdigit(): self.sleep(int(wait))
+                elif e.code < 500: break                        # e.g. a key that isn't accepted: trying again won't help
+                self.sleep(5 * (attempt + 1))
+            except (OSError, EOFError, ValueError):             # no connection, cut off, or not JSON
+                self.refused += 1
+                self.sleep(5 * (attempt + 1))
+        self.row += 1
+        raise Refused(path)
 
 
 def load_airports(path=AIRPORTS):
@@ -69,7 +127,7 @@ def load_airports(path=AIRPORTS):
         next(f)
         for line in f:
             c = line.rstrip('\n').split('\t')
-            out.append({'code': c[0], 'lat': float(c[4]), 'lon': float(c[5]), 'elev_ft': float(c[6] or 0) * 3.281, 'size': c[8]})
+            out.append({'code': c[0], 'country': c[3], 'lat': float(c[4]), 'lon': float(c[5]), 'elev_ft': float(c[6] or 0) * 3.281, 'size': c[8]})
     return out
 
 
@@ -152,69 +210,165 @@ def describe(cs, pts, airports):
         m = (p['ts'] - off) / 60
         if m - last_t >= 1 or p is pts[-1]:
             path.append([round(m, 1), round(p['lat'], 3), round(p['lon'], 3), int(round(p['alt'] / 100))]); last_t = m
-    return {'c': cs, 'from': dep['code'], 'to': arr['code'],
+    return {'c': cs, 'from': dep['code'], 'to': arr['code'], 'india': 'IN' in (dep['country'], arr['country']),
             'd': datetime.fromtimestamp(off, timezone.utc).strftime('%Y-%m-%d'),
             'off': datetime.fromtimestamp(off, timezone.utc).strftime('%H:%M'),
             'min': int(round(mins)), 'cr': int(round(cruise_ft / 100)), 'seen': round(covered / max(1, mins), 2),
             'p': path}
 
 
-def main():
+def read_json(path, default):
+    """What the last run wrote. A file that is there but can't be read is an error, never "nothing yet"."""
+    if not os.path.exists(path): return default
+    with open(path, encoding='utf-8') as fh: return json.load(fh)
+
+
+def write_json(path, d):
+    with open(path + '.tmp', 'w', encoding='utf-8') as fh: json.dump(d, fh, separators=(',', ':'))
+    os.replace(path + '.tmp', path)
+
+
+def to_fetch(fleet, now):
+    """Aircraft whose path is due: those seen flying in the last 36 hours first, then the rest; longest-unfetched first."""
+    def due(v):
+        # a Gulf aircraft: once it has been seen over India since its last fetch, and 4 hours on, so that flight is over
+        if v.get('g'): return v.get('over', 0) > v.get('fetched', 0) and now - v['over'] > 4 * 3600
+        return now - v.get('fetched', 0) > 20 * 3600
+    return sorted((h for h, v in fleet.items() if due(v)),
+                  key=lambda h: (now - fleet[h].get('seen', 0) > 36 * 3600, fleet[h].get('fetched', 0)))
+
+
+def low(flights, nights):
+    """True when tonight's flights are under two thirds of the middle one of the last nights (3 to 14 of them)."""
+    past = [n['flights'] for n in nights[-14:]]
+    return len(past) >= 3 and flights < statistics.median(past) * 2 / 3
+
+
+def accuracy(by_dep):
+    """How far the earlier days would have been from the newest one: median and 9-in-10 error in minutes."""
+    groups = {}
+    for dep, rows in by_dep.items():
+        for f in rows: groups.setdefault((f['c'], dep, f['to']), []).append(f)
+    if not groups: return None
+    newest = sorted({f['d'] for g in groups.values() for f in g})[-2:]
+    mins = lambda f: int(f['off'][:2]) * 60 + int(f['off'][3:])
+    err = {'takeoff': [], 'length': [], 'landing': []}
+    for g in groups.values():
+        g = sorted(g, key=lambda f: f['d'])
+        if len(g) < 4 or g[-1]['d'] not in newest: continue
+        t, past = g[-1], g[:-1]
+        off = statistics.median((mins(f) - mins(t) + 720) % 1440 - 720 for f in past)
+        length = statistics.median(f['min'] for f in past) - t['min']
+        for k, v in (('takeoff', off), ('length', length), ('landing', off + length)): err[k].append(abs(v))
+    n = len(err['length'])
+    return n and {'n': n, **{k: [round(statistics.median(v), 1), round(sorted(v)[int(.9 * (n - 1))], 1)] for k, v in err.items()}} or None
+
+
+def main(argv=None, api=None, now=None):
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
     ap.add_argument('--budget', type=int, default=450)
+    ap.add_argument('--minutes', type=float, default=45, help='stop asking after this long, so there is time to publish')
     ap.add_argument('--key-env', default='ADSBLOL_KEY')
     ap.add_argument('--near', help='only discover aircraft near lat,lon (a quick test)')
     ap.add_argument('--airports', default=AIRPORTS, help='airports.tsv (in the public repo, a copy next to this script)')
-    args = ap.parse_args()
-    os.makedirs(os.path.join(args.out, 'dep'), exist_ok=True)
-    api = Api(os.environ.get(args.key_env) or None, args.budget)
-    airports = load_airports(args.airports)
-    now = time.time()
+    ap.add_argument('--discover-only', action='store_true', help='only add the aircraft flying now to fleet.json')
+    args = ap.parse_args(argv)
+    say = lambda *a: print(*a, file=sys.stderr)
+    dep_dir, warn_f = os.path.join(args.out, 'dep'), os.path.join(os.path.dirname(os.path.abspath(args.out)), 'warning.txt')
+    if os.path.exists(warn_f): os.remove(warn_f)
+    now = now or time.time()
 
-    fleet_f = os.path.join(args.out, 'fleet.json')
-    fleet = json.load(open(fleet_f)) if os.path.exists(fleet_f) else {}      # hex -> {'seen': epoch, 'fetched': epoch}
+    # 0. everything from the last run, read before anything is asked or written
+    fleet_f, status_f = os.path.join(args.out, 'fleet.json'), os.path.join(args.out, 'status.json')
+    try:
+        fleet = read_json(fleet_f, {})            # hex -> {'seen', 'fetched'[, 'g': 1, 'over']}
+        nights = read_json(status_f, {'nights': []})['nights']
+        old = {n[:-5]: read_json(os.path.join(dep_dir, n), None)['f'] for n in os.listdir(dep_dir) if n.endswith('.json')} if os.path.isdir(dep_dir) else {}
+        if old and not fleet: raise ValueError('flights but no fleet.json')
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        say(f'STOPPED, nothing written: the last files cannot be read ({e})'); return 2
+    os.makedirs(dep_dir, exist_ok=True)
+    airports = load_airports(args.airports)
+    api = api or Api(os.environ.get(args.key_env) or None, args.budget, args.minutes)
+
     # 1. who is flying now
     lists = [f'/v2/point/{args.near.replace(",", "/")}/250'] if args.near else [f'/v2/type/{t}' for t in TYPES]
+    new = gulf_new = answered = 0; why = 'no answers'
     for path in lists:
-        d = api.get(path)
+        try: d = api.get(path)
+        except Refused: continue
+        except Stop as e: why = str(e); break
+        answered += 1
         for a in (d or {}).get('ac', []):
             h = a.get('hex', '')
-            if is_indian(h): fleet.setdefault(h, {})['seen'] = now
-    # forget aircraft not seen for 30 days
-    fleet = {h: v for h, v in fleet.items() if now - v.get('seen', 0) < 30 * 86400}
+            gulf = not is_indian(h)
+            if gulf and not (is_gulf(a) and over_india(a)): continue
+            if h not in fleet: new += 1; gulf_new += gulf
+            fleet.setdefault(h, {})['seen'] = now
+            if gulf:
+                # 'over': when it was seen over India; kept from the first sighting until its path is fetched
+                v = fleet[h]; v['g'] = 1
+                if v.get('over', 0) <= v.get('fetched', 0): v['over'] = now
+    if not answered:
+        say(f'STOPPED, nothing written: adsb.lol answered none of {api.used} requests ({why})'); return 2
+    # forget aircraft not seen for 30 days (Gulf ones after 10: they come back when seen over India again)
+    fleet = {h: v for h, v in fleet.items() if now - v.get('seen', 0) < (10 if v.get('g') else 30) * 86400}
+    if args.discover_only:
+        write_json(fleet_f, fleet)
+        say(f'requests {api.used}, refused {api.refused}, lists answered {answered} of {len(lists)}, aircraft known {len(fleet)} '
+            f'({sum(1 for v in fleet.values() if v.get("g"))} Gulf), new {new} ({gulf_new} Gulf)')
+        return 0
 
-    # 2. their last 24 hours, the longest-unfetched first
-    todo = sorted((h for h, v in fleet.items() if now - v.get('fetched', 0) > 20 * 3600), key=lambda h: fleet[h].get('fetched', 0))
-    flights, fetched = [], 0
+    # 2. their last 24 hours
+    todo = to_fetch(fleet, now)
+    flights, fetched, missed, gulf_miss, why = [], 0, 0, [], 'all done'
     for h in todo:
-        if api.left <= 0: break
-        tr = api.get(f'/1/trace/full/{h}')
+        try: tr = api.get(f'/1/trace/full/{h}')
+        except Refused: missed += 1; continue                    # still due: first in line again next night
+        except Stop as e: why = str(e); break
         fleet[h]['fetched'] = now; fetched += 1
-        if not tr: continue
-        for cs, pts in split_flights(tr):
+        hit = False
+        for cs, pts in split_flights(tr or {'timestamp': 0}):
             f = describe(cs, pts, airports)
-            if f: flights.append(f)
+            # a Gulf airline's flight is kept only to or from India (its other flights and overflights are left out)
+            if f and (f.pop('india') or not fleet[h].get('g')): flights.append(f); hit = True
+        # a Gulf aircraft that flew no India leg was passing over: drop it until it is seen over India again
+        if fleet[h].get('g') and not hit: gulf_miss.append(h)
+    for h in gulf_miss: fleet.pop(h, None)
+    count = {'at': datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%MZ'), 'requests': api.used, 'refused': api.refused,
+             'known': len(fleet), 'fetched': fetched, 'missed': missed, 'waiting': len(todo) - fetched, 'flights': len(flights)}
+    say(', '.join(f'{k} {v}' for k, v in count.items()) + f'; ended: {why}; Gulf aircraft known '
+        f'{sum(1 for v in fleet.values() if v.get("g"))} (dropped {len(gulf_miss)} passing over), '
+        f'Gulf flights {sum(1 for f in flights if f["c"][:3] in GULF)}')
+    if not flights:
+        say('STOPPED, nothing written: the night brought no flights'); return 2
 
     # 3. merge into the per-airport files, keeping the last 7 days, one entry per callsign and day
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)).strftime('%Y-%m-%d')
-    by_dep = {}
+    cutoff = (datetime.fromtimestamp(now, timezone.utc) - timedelta(days=KEEP_DAYS)).strftime('%Y-%m-%d')
+    by_dep, merged = {}, {}
     for f in flights: by_dep.setdefault(f.pop('from'), []).append(f)
-    for dep in set(by_dep) | {n[:-5] for n in os.listdir(os.path.join(args.out, 'dep')) if n.endswith('.json')}:
-        path = os.path.join(args.out, 'dep', dep + '.json')
-        old = json.load(open(path))['f'] if os.path.exists(path) else []
-        keep = {(f['c'], f['d']): f for f in old + by_dep.get(dep, []) if f['d'] >= cutoff}
+    for dep in set(by_dep) | set(old):
+        path = os.path.join(dep_dir, dep + '.json')
+        keep = {(f['c'], f['d']): f for f in old.get(dep, []) + by_dep.get(dep, []) if f['d'] >= cutoff}
         if not keep:
             if os.path.exists(path): os.remove(path)
             continue
-        rows = sorted(keep.values(), key=lambda f: (f['to'], f['off'], f['d']))
-        with open(path, 'w') as fh:
-            json.dump({'v': 1, 'airport': dep, 'made': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ'),
-                       'credit': 'adsb.lol, ODbL 1.0', 'f': rows}, fh, separators=(',', ':'))
-    json.dump(fleet, open(fleet_f, 'w'), separators=(',', ':'))
-    print(f'requests {api.used}, aircraft known {len(fleet)}, fetched {fetched}, flights {len(flights)}, '
-          f'airports {len(by_dep)}, still to fetch {max(0, len(todo) - fetched)}', file=sys.stderr)
+        rows = merged[dep] = sorted(keep.values(), key=lambda f: (f['to'], f['off'], f['d']))
+        write_json(path, {'v': 1, 'airport': dep, 'made': count['at'], 'credit': 'adsb.lol, ODbL 1.0', 'f': rows})
+    write_json(fleet_f, fleet)
+
+    # 4. this night against the ones before
+    acc = accuracy(merged)
+    say(f'kept {sum(map(len, merged.values()))} flights from {len(merged)} airports; tested on the newest day (minutes, median and 9 in 10): {acc}')
+    fell = low(len(flights), nights)
+    write_json(status_f, {'nights': (nights + [{**count, 'accuracy': acc}])[-30:]})
+    if fell:
+        text = f'flights fell to {len(flights)}; the nights before: {[n["flights"] for n in nights[-14:]]}'
+        with open(warn_f, 'w', encoding='utf-8') as fh: fh.write(text + '\n')
+        say('WARNING: ' + text)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

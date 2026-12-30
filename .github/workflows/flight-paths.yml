@@ -4,11 +4,19 @@
 #
 # The data branch is replaced by a single new commit each night, so the repository doesn't grow day by day; the files
 # themselves keep the last 7 days. Data: adsb.lol, Open Database Licence 1.0 (LICENSE on the data branch).
-# Optional secret ADSBLOL_KEY (free, from https://www.adsb.lol/request): 1,000 requests a day instead of 500.
+# Optional secret ADSBLOL_KEY (free, from https://www.adsb.lol/request): 1,000 requests a day of our
+# own, instead of 500 for the runner's internet address, which other people's jobs may have used up.
+# Three daytime runs only look for aircraft flying then (about 30 requests each, no paths), so the night run knows
+# aircraft that fly only by day; the night run fetches the paths. Collects Indian aircraft and Gulf airlines over India.
 name: flight-paths
 on:
-  schedule: [{ cron: '35 23 * * *' }]      # 05:05 IST, after India's evening flights have landed
+  schedule:
+    - cron: '35 23 * * *'      # 05:05 IST, after India's evening flights have landed: paths
+    - cron: '35 4 * * *'       # 10:05 IST: find aircraft only
+    - cron: '35 10 * * *'      # 16:05 IST: find aircraft only
+    - cron: '35 16 * * *'      # 22:05 IST: find aircraft only
   workflow_dispatch: {}
+# A red run: either nothing was published (the reason is in the Harvest or Last night's files step), or flights fell.
 permissions: { contents: write }
 concurrency: { group: flight-paths, cancel-in-progress: false }
 jobs:
@@ -20,10 +28,18 @@ jobs:
       - name: Last night's files
         run: |
           mkdir -p out
-          git fetch --depth 1 origin data && git --work-tree=out checkout FETCH_HEAD -- . || echo "first run"
+          # 2 = the branch isn't there yet; anything else that fails stops the run, so the 7 days are never published over
+          code=0; git ls-remote --exit-code origin refs/heads/data > /dev/null || code=$?
+          if [ "$code" = 2 ]; then echo "first run"; exit 0; fi
+          [ "$code" = 0 ]
+          git fetch --depth 1 origin data
+          git --work-tree=out checkout FETCH_HEAD -- .
       - name: Harvest
         env: { ADSBLOL_KEY: '${{ secrets.ADSBLOL_KEY }}' }
-        run: python3 -I harvest.py --out out --airports airports.tsv --budget ${{ secrets.ADSBLOL_KEY != '' && 950 || 450 }}
+        run: >-
+          python3 -I harvest.py --out out --airports airports.tsv
+          --budget ${{ secrets.ADSBLOL_KEY != '' && 900 || 450 }}
+          ${{ github.event_name == 'schedule' && github.event.schedule != '35 23 * * *' && '--discover-only' || '' }}
       - name: Publish
         run: |
           cp LICENSE-DATA out/LICENSE
@@ -31,3 +47,5 @@ jobs:
           git init -q -b data && git add -A
           git -c user.name=flight-paths -c user.email=actions@users.noreply.github.com commit -qm "Flight paths $(date -u +%F)"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" data
+      - name: Did flights fall by a third?
+        run: if [ -f warning.txt ]; then cat warning.txt; exit 1; fi      # published all the same; red so that GitHub sends an email
